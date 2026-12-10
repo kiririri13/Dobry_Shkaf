@@ -1,22 +1,71 @@
 import Link from "next/link";
-import { useState } from "react";
-import { useData } from "@/lib/useData";
-import type { EcoStats, Transfer } from "@/lib/types";
+import { useEffect, useState } from "react";
+import { api } from "@/lib/api";
+import type { EcoStats, ItemPage, Transfer } from "@/lib/types";
+import RequestStatus from "./RequestStatus";
 
 const monthFormat = new Intl.DateTimeFormat("ru-RU", { month: "short" });
 const numberFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
+const weightFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 3 });
 const percentFormat = new Intl.NumberFormat("ru-RU", { style: "percent", maximumFractionDigits: 1 });
 const categoryColors = ["#183f2e", "#2f7958", "#3bac7b", "#97c7a8"];
 
 function kilograms(value: number | null | undefined) {
-  return value == null ? "—" : numberFormat.format(value) + " кг";
+  return value == null ? "—" : weightFormat.format(value) + " кг";
 }
 
 type ItemEco = {
-  event: { active: boolean } | null;
-  credits: { lineId: string; co2eKg: number | null; counted: boolean }[];
+  event: { active: boolean; creditedAt: string } | null;
+  credits: { lineId: string; co2eKg: number | null; weightKg: number | null; counted: boolean }[];
   recalculations: { lineId: string; co2eKg: number; coefficientVersion: number }[];
 };
+
+function useItemEcology(enabled: boolean) {
+  const [attempt, setAttempt] = useState(0);
+  const [result, setResult] = useState<{ attempt: number; items?: Record<string, ItemEco>; error?: string }>();
+
+  useEffect(() => {
+    if (!enabled) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    async function load() {
+      const itemIds = new Set<string>();
+      let totalPages = 1;
+      for (let page = 0; page < totalPages; page++) {
+        const listings = await api<ItemPage>("/items?mine=true&page=" + page, { signal });
+        totalPages = listings.totalPages;
+        for (const { id, status } of listings.items) {
+          if (status === "TRANSFERRED" || status === "CLOSED") itemIds.add(id);
+        }
+      }
+      const responses = await Promise.allSettled([...itemIds].map(async (id) => {
+        const data = await api<ItemEco>("/items/" + encodeURIComponent(id) + "/eco", { signal });
+        return { id, data };
+      }));
+      const items: Record<string, ItemEco> = {};
+      let error: string | undefined;
+      for (const response of responses) {
+        if (response.status === "fulfilled") items[response.value.id] = response.value.data;
+        else error = "Не удалось загрузить массу учтенных вещей.";
+      }
+      if (!signal.aborted) setResult({ attempt, items, error });
+    }
+
+    void load().catch(() => {
+      if (!signal.aborted) setResult({ attempt, error: "Не удалось загрузить объявления для расчета массы." });
+    });
+    return () => controller.abort();
+  }, [enabled, attempt]);
+
+  const current = enabled && result?.attempt === attempt ? result : undefined;
+  return {
+    items: current?.items,
+    loading: enabled && !current,
+    error: current?.error,
+    retry: () => setAttempt((value) => value + 1),
+  };
+}
 
 function EcoCategories({ categories }: { categories?: EcoStats["byCategory"] }) {
   const rows = (categories ?? []).filter(({ quantity }) => quantity > 0).sort((a, b) => b.quantity - a.quantity);
@@ -50,10 +99,9 @@ function EcoCategories({ categories }: { categories?: EcoStats["byCategory"] }) 
   </section>;
 }
 
-function EcoActivity({ transfer }: { transfer: Transfer & { completedAt: string } }) {
+function EcoActivity({ transfer, eco }: { transfer: Transfer & { completedAt: string }; eco?: ItemEco }) {
   const { id, item, completedAt, myRole } = transfer;
   const action = item.deliveryMethod === "EXCHANGE" ? "Обмен: " : myRole === "GIVER" ? "Передано: " : "Получено: ";
-  const eco = useData<ItemEco>(myRole === "GIVER" ? "/items/" + encodeURIComponent(item.id) + "/eco" : "").data;
   const estimates = eco?.event?.active ? eco.credits.filter((credit) => credit.counted).map((credit) => {
     const latest = eco.recalculations.filter((entry) => entry.lineId === credit.lineId)
       .sort((a, b) => b.coefficientVersion - a.coefficientVersion)[0];
@@ -80,19 +128,26 @@ export default function ProfileEco({ stats, completedTransfers, transfers }: {
   const recent = (transfers ?? []).filter((entry): entry is Transfer & { completedAt: string } =>
     entry.status === "COMPLETED" && Boolean(entry.completedAt))
     .sort((a, b) => Date.parse(b.completedAt) - Date.parse(a.completedAt));
-  const now = new Date();
-  const months = Array.from({ length: period === "year" ? 12 : 6 }, (_, i) => {
-    const start = new Date(now.getFullYear(), period === "year" ? i : now.getMonth() - 5 + i, 1);
-    const end = new Date(start.getFullYear(), start.getMonth() + 1, 1);
-    const total = recent.filter(({ completedAt }) => {
-      const time = Date.parse(completedAt);
-      return time >= start.getTime() && time < end.getTime();
-    }).length;
-    return { label: monthFormat.format(start).replace(/\.$/, ""), total };
-  });
-  const step = Math.max(5, Math.ceil(Math.max(...months.map(({ total }) => total)) / 3));
-  const co2 = stats?.contribution.co2eKg;
   const given = recent.filter((entry) => entry.myRole === "GIVER");
+  const ecology = useItemEcology(Boolean(transfers));
+  const monthlyWeights = new Map<number, number>();
+  for (const { event, credits } of Object.values(ecology.items ?? {})) {
+    if (!event?.active) continue;
+    const weight = credits.reduce((sum, credit) => sum + (credit.counted ? credit.weightKg ?? 0 : 0), 0);
+    const date = new Date(event.creditedAt);
+    const month = new Date(date.getFullYear(), date.getMonth(), 1).getTime();
+    monthlyWeights.set(month, (monthlyWeights.get(month) ?? 0) + weight);
+  }
+
+  const now = new Date();
+  const monthCount = period === "year" ? 12 : 6;
+  const months = Array.from({ length: monthCount }, (_, index) => {
+    const start = new Date(now.getFullYear(), now.getMonth() - monthCount + 1 + index, 1);
+    return { label: monthFormat.format(start).replace(/\.$/, ""), total: monthlyWeights.get(start.getTime()) ?? 0 };
+  });
+  const peak = Math.max(...months.map(({ total }) => total));
+  const step = Math.max(0.001, Math.ceil(peak / 3 * 1000) / 1000);
+  const co2 = stats?.contribution.co2eKg;
   const exchanges = given.filter(({ item }) => item.deliveryMethod === "EXCHANGE").length;
   const metrics = transfers ? [
     ["home-package.svg", "Передано", given.length - exchanges],
@@ -116,27 +171,37 @@ export default function ProfileEco({ stats, completedTransfers, transfers }: {
     </dl>
     <section className="panel eco-trend">
       <header>
-        <h2>Динамика вклада</h2>
+        <div>
+          <h2>Динамика вклада</h2>
+          {transfers && <p>Масса учтенных вещей, кг</p>}
+        </div>
         {transfers && <select aria-label="Период графика" value={period} onChange={(event) => setPeriod(event.target.value)}>
           <option value="year">За год</option>
           <option value="half-year">За полгода</option>
         </select>}
       </header>
-      {transfers ? <div className="eco-plot">
-        <div className="eco-scale" aria-hidden="true">{[3, 2, 1, 0].map((line) => <span key={line}>{line * step}</span>)}</div>
-        <ul className="eco-chart" aria-label="Число завершенных передач по месяцам" style={{ gridTemplateColumns: `repeat(${months.length}, minmax(0, 1fr))` }}>
-          {months.map(({ label, total }) => <li key={label} aria-label={`${label}: ${total}`}>
-            <div className="eco-bar"><span style={{ height: `${total / (3 * step) * 100}%` }} /></div>
-            <span>{label}</span>
-          </li>)}
-        </ul>
-      </div> : <p>Данные по месяцам доступны в личном профиле.</p>}
+      {!transfers && <p>Данные по месяцам доступны в личном профиле.</p>}
+      <RequestStatus loading={ecology.loading} error={ecology.error} retry={ecology.retry} />
+      {transfers && !ecology.loading && !ecology.error && (peak > 0
+        ? <div className="eco-plot">
+          <div className="eco-scale" aria-hidden="true">{[3, 2, 1, 0].map((line) => <span key={line}>{weightFormat.format(line * step)}</span>)}</div>
+          <ul className="eco-chart" aria-label="Масса учтенных вещей по месяцам" style={{ gridTemplateColumns: `repeat(${months.length}, minmax(0, 1fr))` }}>
+            {months.map(({ label, total }) => {
+              const caption = `${label}: ${kilograms(total)}`;
+              return <li key={label} aria-label={caption} title={caption}>
+                <div className="eco-bar">{total > 0 && <span style={{ height: `${total / (3 * step) * 100}%` }} />}</div>
+                <span>{label}</span>
+              </li>;
+            })}
+          </ul>
+        </div>
+        : <p>За выбранный период нет данных о массе учтенных вещей.</p>)}
     </section>
     <EcoCategories categories={stats?.byCategory} />
     {transfers && <section className="eco-recent">
       <h2>Последняя активность</h2>
       {recent.length ? <div className="eco-activities">
-        {recent.slice(0, 3).map((transfer) => <EcoActivity key={transfer.id} transfer={transfer} />)}
+        {recent.slice(0, 3).map((transfer) => <EcoActivity key={transfer.id} transfer={transfer} eco={transfer.myRole === "GIVER" ? ecology.items?.[transfer.item.id] : undefined} />)}
       </div> : <p>Завершенных передач пока нет.</p>}
     </section>}
   </div>;

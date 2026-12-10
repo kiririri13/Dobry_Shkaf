@@ -25,7 +25,7 @@ export default function PointMap(props: PointMapProps) {
     {yandexKey && !unavailable ? <YandexPointMap {...props} apiKey={yandexKey} onUnavailable={showError} />
       : <div className={props.onPick ? "point-editor-map" : undefined}>
         <div className="map map-unavailable" role="status">
-          <p>Яндекс Карта недоступна.</p>
+          <p>{yandexKey ? "Не удалось загрузить Яндекс Карты." : "Карта недоступна: ключ Яндекс Карт не настроен."}</p>
           {yandexKey && <button type="button" className="secondary" onClick={() => setUnavailable(false)}>Повторить</button>}
         </div>
       </div>}
