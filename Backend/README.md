@@ -25,7 +25,7 @@
 
 ## 1. Запуск бэкенда у себя
 
-Нужны **Java 21+** и запущенный **Docker Desktop**. Из папки `DobryShkaf`:
+Нужны **Java 21+** и запущенный **Docker Desktop**. Из папки `Backend`:
 
 ```bash
 ./mvnw spring-boot:run
